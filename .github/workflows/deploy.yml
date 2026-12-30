@@ -1,0 +1,83 @@
+# CI + deploy of the chat remote to Cloudflare Workers (wrangler.jsonc).
+# - pull_request: lint, typecheck, test, build, then `wrangler versions upload`
+#   and a PR comment with the preview URL (skipped for forks/dependabot).
+# - push on main: same checks, then `wrangler deploy` (production).
+# VITE_AI_API_URL comes from GitHub Variables of the `production` / `preview` environments.
+name: deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  build-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
+    env:
+      # Same-repo PRs and pushes get secrets; forks and dependabot do not.
+      CAN_DEPLOY: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: npm test
+
+      - name: Build (tsc && vite build)
+        run: npm run build
+        env:
+          VITE_AI_API_URL: ${{ vars.VITE_AI_API_URL }}
+
+      - name: Deploy (production)
+        if: github.event_name != 'pull_request'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.INGREDIENT_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          packageManager: npm
+          wranglerVersion: 4.176.0
+          command: deploy
+
+      - name: Upload preview version
+        id: preview
+        if: github.event_name == 'pull_request' && env.CAN_DEPLOY == 'true'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.INGREDIENT_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          packageManager: npm
+          wranglerVersion: 4.176.0
+          command: versions upload
+
+      - name: Comment preview URL
+        if: steps.preview.outputs.deployment-url != ''
+        uses: actions/github-script@v9
+        env:
+          PREVIEW_URL: ${{ steps.preview.outputs.deployment-url }}
+        with:
+          script: |
+            const marker = '<!-- cf-preview:ingredient-chat -->';
+            const body = `${marker}\nPreview (ingredient-chat): ${process.env.PREVIEW_URL}/remoteEntry.js\nCommit: ${context.payload.pull_request.head.sha}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const old = comments.find((c) => c.body?.includes(marker));
+            if (old) await github.rest.issues.updateComment({ owner, repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
